@@ -60,9 +60,18 @@ int main() {
     matmul(test1.m1,test1.m2,out);
     auto end = std::chrono::high_resolution_clock::now();
     auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
-    std::cout<<"Completed matmul in:"<<duration.count()<<" microseconds\n";
+    std::cout<<"Completed matmul in:"<<duration.count()/1e6<<" seconds\n";
 
     test1.validate(out);
+
+
+    start = std::chrono::high_resolution_clock::now();
+    matmul_multithread(test1.m1,test1.m2,out,8);
+    end = std::chrono::high_resolution_clock::now();
+    duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    std::cout<<"Completed matmul in:"<<duration.count()/1e6<<" seconds\n";
+    test1.validate(out);
+
 
 
     return 0;
