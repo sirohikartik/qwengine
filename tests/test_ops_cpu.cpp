@@ -77,8 +77,8 @@ class tests_matadd {
 
     void validate(Tensor& out)  {
         
-        for(int i=0;i<rows1;i++) 
-            for(int j=0;j<cols1;j++) 
+        for(size_t i=0;i<rows1;i++) 
+            for(size_t j=0;j<cols1;j++) 
                 assert(std::fabs(out.data[i*cols1+j] - m1.data[i*cols1+j] - m2.data[i*cols2+j])<1e-3f);
 
     }
@@ -119,6 +119,15 @@ int main() {
     std::cout<<"Completed matadd in:"<<duration.count()/1e3<<" milliseconds\n";
 
     test2.validate(out2);
+
+    start = std::chrono::high_resolution_clock::now();
+    matadd_multithread(test2.m1,test2.m2,out2,8);
+    end = std::chrono::high_resolution_clock::now();
+    duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start);
+    std::cout<<"Completed matadd in:"<<duration.count()/1e3<<" milliseconds\n";
+
+    test2.validate(out2);
+
 
 
 
