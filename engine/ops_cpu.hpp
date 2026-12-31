@@ -75,3 +75,19 @@ void matmul_multithread(Tensor& t1, Tensor& t2,Tensor& dest,size_t num_workers) 
     }
 
 
+void matadd(Tensor& t1, Tensor&t2, Tensor& dest) {
+
+    int r1 = t1.dim[0];
+    int r2 = t2.dim[0];
+    int c1 = t1.dim[1];
+    int c2 = t2.dim[1];
+
+    if( r1!=r2 || r1!=dest.dim[0] || c1 != c2 || c1 != dest.dim[1] ) {
+        show("Dimensions do not match.");
+        return;}
+
+    for(int i=0;i<r1;i++) 
+        for(int j=0;j<c1;j++) 
+            dest.data[i*c1+j] = t1.data[i*c1+j] + t2.data[i*c1+j];
+}
+
