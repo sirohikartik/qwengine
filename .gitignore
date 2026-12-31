@@ -1,0 +1,15 @@
+# Model weights
+/Qwen2.5-1.5B/
+*.safetensors
+
+# Compiled binaries & build artifacts
+/engine/exp
+/test_cpu
+*.o
+*.a
+*.out
+*.dSYM/
+build/
+
+# macOS
+.DS_Store
