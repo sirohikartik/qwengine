@@ -322,7 +322,7 @@ inline void softmax_multithread(float* x, size_t n, size_t num_workers) {
         });
     }
     for(auto& th : threads) th.join();
-}
+} // only for final vocab not for attention, thread overhead kills perf
 
 
 

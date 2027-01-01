@@ -10,6 +10,12 @@
 *.out
 *.dSYM/
 build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+Makefile
 
 # macOS
 .DS_Store
