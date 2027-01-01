@@ -452,8 +452,10 @@ int main() {
         print_perf("rope 12x128 (10k)", secs, rp_flops, rp_bytes);
     }
 
-    // 9. matvec_bf16 (Qwen2.5-1.5B shapes: q_proj w/ bias, gate_proj w/o bias, lm_head w/o bias)
-    auto bench_matvec_bf16 = [&](const char* label, size_t M, size_t K, bool use_bias, size_t iters, bool verify_all) {
+    // 9. matvec_bf16 (Qwen2.5-1.5B shapes: spawn-per-call vs persistent ThreadPool)
+    ThreadPool pool(8);
+    auto bench_matvec_bf16 = [&](const char* label_spawn, const char* label_pool,
+                                 size_t M, size_t K, bool use_bias, size_t iters, bool verify_all) {
         std::vector<float> xv(K), ov(M, 0.0f);
         std::vector<uint16_t> wv(M * K);
         std::vector<uint16_t> bv(use_bias ? M : 0);
@@ -467,19 +469,26 @@ int main() {
         Tensor tbv(use_bias ? bv.data() : nullptr, 1, use_bias ? M : 0, DType::BF16);
         Tensor tov(ov.data(), 1, M, DType::F32);
 
-        matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, 8);
-        size_t check_step = verify_all ? 1 : (M / 64 + 1);
-        for (size_t r = 0; r < M; r += check_step) {
-            double ref = use_bias ? static_cast<double>(bf16_to_fp32(bv[r])) : 0.0;
-            for (size_t k = 0; k < K; k++) {
-                ref += static_cast<double>(xv[k]) * bf16_to_fp32(wv[r * K + k]);
-            }
-            if (!(std::fabs(ov[r] - static_cast<float>(ref)) < 1e-4f)) {
-                std::cerr << "MISMATCH " << label << " r=" << r << " got=" << ov[r] << " ref=" << ref << " diff=" << std::fabs(ov[r] - ref) << "\n";
-                std::abort();
-            }
-        }
+        double mv_flops = static_cast<double>(iters) * (2.0 * M * K + (use_bias ? M : 0));
+        double mv_bytes = static_cast<double>(iters) * (static_cast<double>(M) * K * sizeof(uint16_t) + K * sizeof(float) + M * sizeof(float));
 
+        auto verify = [&]() {
+            size_t check_step = verify_all ? 1 : (M / 64 + 1);
+            for (size_t r = 0; r < M; r += check_step) {
+                double ref = use_bias ? static_cast<double>(bf16_to_fp32(bv[r])) : 0.0;
+                for (size_t k = 0; k < K; k++) {
+                    ref += static_cast<double>(xv[k]) * bf16_to_fp32(wv[r * K + k]);
+                }
+                if (!(std::fabs(ov[r] - static_cast<float>(ref)) < 1e-4f)) {
+                    std::cerr << "MISMATCH " << label_pool << " r=" << r << " got=" << ov[r] << " ref=" << ref << " diff=" << std::fabs(ov[r] - ref) << "\n";
+                    std::abort();
+                }
+            }
+        };
+
+        // Spawn-per-call
+        matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, 8);
+        verify();
         volatile float sink = 0.0f;
         auto s = Clock::now();
         for (size_t it = 0; it < iters; it++) {
@@ -487,16 +496,27 @@ int main() {
             sink = ov[0];
         }
         auto e = Clock::now();
-        (void)sink;
         double dt = std::chrono::duration<double>(e - s).count();
-        double mv_flops = static_cast<double>(iters) * (2.0 * M * K + (use_bias ? M : 0));
-        double mv_bytes = static_cast<double>(iters) * (static_cast<double>(M) * K * sizeof(uint16_t) + K * sizeof(float) + M * sizeof(float));
-        print_perf(label, dt, mv_flops, mv_bytes);
+        print_perf(label_spawn, dt, mv_flops, mv_bytes);
+
+        // Persistent ThreadPool
+        std::memset(ov.data(), 0, M * sizeof(float));
+        matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, pool);
+        verify();
+        s = Clock::now();
+        for (size_t it = 0; it < iters; it++) {
+            matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, pool);
+            sink = ov[0];
+        }
+        e = Clock::now();
+        (void)sink;
+        dt = std::chrono::duration<double>(e - s).count();
+        print_perf(label_pool, dt, mv_flops, mv_bytes);
     };
 
-    bench_matvec_bf16("matvec q_proj (x20)",   1536,   1536, true,  20, true);
-    bench_matvec_bf16("matvec gate (x10)",     8960,   1536, false, 10, false);
-    bench_matvec_bf16("matvec lm_head (x5)",   151936, 1536, false, 5,  false);
+    bench_matvec_bf16("matvec q_proj spawn x20", "matvec q_proj pool  x20", 1536,   1536, true,  20, true);
+    bench_matvec_bf16("matvec gate   spawn x10", "matvec gate   pool  x10", 8960,   1536, false, 10, false);
+    bench_matvec_bf16("matvec lmhead spawn x5",  "matvec lmhead pool  x5",  151936, 1536, false, 5,  false);
 
     // 10. argmax (Qwen2.5-1.5B vocab_size = 151936)
     {

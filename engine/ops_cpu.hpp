@@ -2,6 +2,7 @@
 #pragma  once 
 #include "load.hpp"
 #include "tensor.hpp"
+#include "thread_pool.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -410,6 +411,35 @@ const size_t M = w_bf16.dim[0]; const size_t K = w_bf16.dim[1];
 
     for(auto& th : threads) th.join();
 
+}
+
+inline void matvec_bf16(
+        const Tensor& x_f32, const Tensor& w_bf16,
+        const Tensor* bias_bf16, Tensor& out_f32,
+        ThreadPool& pool) {
+
+    const float* x = x_f32.f32();
+    const uint16_t* w = w_bf16.bf16();
+    const uint16_t* b = bias_bf16 ? bias_bf16->bf16() : nullptr;
+    float* out = out_f32.f32();
+    const size_t M = w_bf16.dim[0];
+    const size_t K = w_bf16.dim[1];
+
+    if (x_f32.size() != K || out_f32.size() != M || (bias_bf16 && bias_bf16->size() != M)) {
+        show("Invalid size");
+        return;
+    }
+
+    pool.parallel_for(M, [&](size_t i_start, size_t i_end) {
+        for (size_t i = i_start; i < i_end; i++) {
+            const uint16_t* row = w + i * K;
+            float sum = 0.0f;
+            for (size_t k = 0; k < K; k++) {
+                sum += x[k] * bf16_to_fp32(row[k]);
+            }
+            out[i] = sum + (b ? bf16_to_fp32(b[i]) : 0.0f);
+        }
+    });
 }
 
 inline size_t argmax(const Tensor& logits_f32) {
