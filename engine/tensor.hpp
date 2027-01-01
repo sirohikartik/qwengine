@@ -1,41 +1,42 @@
 #pragma once
-#include<unistd.h>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
 
+enum class DType { F32, BF16 };
 
 struct Tensor {
-    float* data; // raw pointer to data in memory
-    size_t dim[2]; 
-    size_t len;
+    void* data = nullptr;
+    size_t dim[2] = {0, 0};
+    size_t len = 0;
+    DType dtype = DType::F32;
 
-    Tensor() {}
+    Tensor() = default;
 
-    Tensor(float* d, size_t r, size_t c) : data(d) {
-    
-        dim[0] = r;
-        dim[1] = c;
-        len = dim[0]*dim[1];
+    Tensor(void* d, size_t r, size_t c, DType dt = DType::F32)
+        : data(d), dim{r, c}, len(r * c), dtype(dt) {}
 
+    float* f32() {
+        assert(dtype == DType::F32);
+        return static_cast<float*>(data);
     }
 
-    Tensor(const Tensor& t) {
-
-        data = t.data;
-        dim[0] = t.dim[0];
-        dim[1] = t.dim[1];
-        len = t.len;
+    const float* f32() const {
+        assert(dtype == DType::F32);
+        return static_cast<const float*>(data);
     }
 
-    Tensor& operator= (const Tensor& t) {
-
-        data = t.data;
-        dim[0] = t.dim[0];
-        dim[1] = t.dim[1];
-        len = t.len;
-        return *this;
-
+    uint16_t* bf16() {
+        assert(dtype == DType::BF16);
+        return static_cast<uint16_t*>(data);
     }
-        
-    size_t size() {
-            return len;
-        }
+
+    const uint16_t* bf16() const {
+        assert(dtype == DType::BF16);
+        return static_cast<const uint16_t*>(data);
+    }
+
+    size_t size() const {
+        return len;
+    }
 };
