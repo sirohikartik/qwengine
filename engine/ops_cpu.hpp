@@ -4,7 +4,6 @@
 #include "tensor.hpp"
 #include <algorithm>
 #include <cmath>
-#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <thread>
@@ -137,9 +136,6 @@ void matadd_multithread(Tensor& t1, Tensor&t2, Tensor& dest,size_t num_workers) 
     }
 
     for(auto& th : threads) th.join();
-
-
-
 }
 
 inline float bf16_to_fp32(uint16_t b){
@@ -325,4 +321,111 @@ inline void softmax_multithread(float* x, size_t n, size_t num_workers) {
         });
     }
     for(auto& th : threads) th.join();
+}
+
+
+
+
+inline void swiglu(const Tensor& gate_f32, const Tensor& up_f32, Tensor& out_f32) {
+    size_t n  = gate_f32.size();
+    if (up_f32.size() != n || out_f32.size() != n) {
+        show("Dimensions do not match.");
+        return;
+    }
+    for(size_t i =0;i<n;i++) {
+        float g = gate_f32.f32()[i]; 
+        out_f32.f32()[i] = g/(1.0f + std::exp(-g)) * up_f32.f32()[i]; ;
+    }
+} // no need for its multithreaded version as lengths won't exceed 8000ish
+
+
+
+inline void rope(Tensor& x_f32, size_t n_heads, size_t head_dim, size_t pos, float theta = 1000000.0f) {
+    if (x_f32.size() < n_heads * head_dim) {
+        show("rope: tensor smaller than n_heads * head_dim.");
+        return;
+    }
+    const size_t half = head_dim / 2;
+    float* base = x_f32.f32();
+
+    for (size_t h = 0; h < n_heads; h++) {
+        float* head_ptr = base + h * head_dim;
+        for (size_t i = 0; i < half; i++) {
+            float freq = 1.0f / std::pow(theta, (2.0f * i) / head_dim);
+            float angle = static_cast<float>(pos) * freq;
+            float c = std::cos(angle);
+            float s = std::sin(angle);
+
+            float x0 = head_ptr[i];
+            float x1 = head_ptr[i + half];
+            head_ptr[i]        = x0 * c - x1 * s;
+            head_ptr[i + half] = x0 * s + x1 * c;
+        }
+    }
+}
+
+
+inline void matvec_bf16 (
+        const Tensor& x_f32, const Tensor& w_bf16,
+        const Tensor* bias_bf16, Tensor& out_f32,
+        size_t num_workers = 8
+       ) {
+
+
+    const float* x = x_f32.f32();
+    const uint16_t* w = w_bf16.bf16();
+    const uint16_t* b = bias_bf16 ? bias_bf16->bf16() : nullptr;
+    float* out = out_f32.f32();
+const size_t M = w_bf16.dim[0]; const size_t K = w_bf16.dim[1];
+
+
+ if(x_f32.size() != K || out_f32.size() != M || (bias_bf16 && bias_bf16->size() != M)) {
+
+         show("Invalid size"); return;
+
+         }
+    auto worker = [&](size_t i_start, size_t i_end) {
+               for(size_t i = i_start;i<i_end;i++) {
+
+                   const uint16_t* row = w + i*K;
+                   float sum = 0.0f;
+                   for(size_t k = 0;k<w_bf16.dim[1];k++) {
+                       sum += x[k] * bf16_to_fp32(row[k]);
+                   }
+                   out[i] = sum + (b?bf16_to_fp32(b[i]) : 0.0f);
+               } 
+
+    };
+    
+    std::vector<std::thread> threads;
+    threads.reserve(num_workers);
+
+    size_t chunk = (w_bf16.dim[0] + num_workers -1) / num_workers;
+    for(size_t i = 0; i < num_workers; i++) {
+        size_t i_start = chunk * i;
+        if(i_start >= w_bf16.dim[0]) break;
+        size_t i_end = std::min(i_start + chunk, w_bf16.dim[0]);
+        threads.emplace_back(worker, i_start, i_end);
+    }
+
+    for(auto& th : threads) th.join();
+
+}
+
+inline size_t argmax(const Tensor& logits_f32) {
+    const size_t n = logits_f32.size();
+    if (n == 0) {
+        show("argmax: empty tensor.");
+        return 0;
+    }
+    const float* x = logits_f32.f32();
+    size_t best_idx = 0;
+    float best_val = x[0];
+    for (size_t i = 1; i < n; i++) {
+        if (x[i] > best_val) {
+            best_val = x[i];
+            best_idx = i;
+        }
+    }
+    return best_idx;
 }

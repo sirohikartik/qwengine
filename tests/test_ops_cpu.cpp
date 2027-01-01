@@ -363,6 +363,168 @@ int main() {
     bench_softmax("softmax 1T (152k x20)",  "softmax_mt 8T (152k x20)",  151936, 20);
     bench_softmax("softmax 1T (1M x5)",     "softmax_mt 8T (1M x5)",     1u << 20, 5);
 
+    // 7. swiglu (Qwen2.5-1.5B intermediate_size = 8960)
+    {
+        const size_t inter = 8960;
+        std::vector<float> gate(inter), up(inter), sw_out(inter);
+        for (size_t i = 0; i < inter; i++) {
+            gate[i] = std::sin(static_cast<float>(i) * 0.03f) * 5.0f;
+            up[i] = std::cos(static_cast<float>(i) * 0.05f) * 2.0f;
+        }
+        Tensor tg(gate.data(), 1, inter, DType::F32);
+        Tensor tu(up.data(), 1, inter, DType::F32);
+        Tensor to_sw(sw_out.data(), 1, inter, DType::F32);
+
+        swiglu(tg, tu, to_sw);
+        for (size_t i = 0; i < inter; i++) {
+            double g = gate[i];
+            double ref = (g / (1.0 + std::exp(-g))) * up[i];
+            assert(std::fabs(sw_out[i] - static_cast<float>(ref)) < 1e-5f);
+        }
+
+        const size_t iters = 10000;
+        volatile float sink = 0.0f;
+        start = Clock::now();
+        for (size_t it = 0; it < iters; it++) {
+            swiglu(tg, tu, to_sw);
+            sink = sw_out[0];
+        }
+        end = Clock::now();
+        (void)sink;
+        secs = std::chrono::duration<double>(end - start).count();
+        double sw_flops = static_cast<double>(iters) * 4.0 * inter; // neg/exp, +1, div, mul
+        double sw_bytes = static_cast<double>(iters) * 3.0 * inter * sizeof(float);
+        print_perf("swiglu 8960 (10k)", secs, sw_flops, sw_bytes);
+    }
+
+    // 8. rope (Qwen2.5-1.5B: 12 Q heads, head_dim=128, theta=1e6)
+    {
+        const size_t n_heads = 12, head_dim = 128, half = head_dim / 2;
+        const size_t total = n_heads * head_dim;
+        const float theta = 1000000.0f;
+        std::vector<float> base_q(total), q(total);
+        for (size_t i = 0; i < total; i++) {
+            base_q[i] = std::sin(static_cast<float>(i) * 0.13f);
+        }
+
+        // pos=0 must be exact identity
+        q = base_q;
+        Tensor tq(q.data(), 1, total, DType::F32);
+        rope(tq, n_heads, head_dim, 0, theta);
+        for (size_t i = 0; i < total; i++) {
+            assert(std::fabs(q[i] - base_q[i]) < 1e-6f);
+        }
+
+        // pos=37: check exact half-split rotation & norm preservation
+        const size_t pos = 37;
+        q = base_q;
+        rope(tq, n_heads, head_dim, pos, theta);
+        for (size_t h = 0; h < n_heads; h++) {
+            double norm_before = 0.0, norm_after = 0.0;
+            for (size_t i = 0; i < half; i++) {
+                double freq = 1.0 / std::pow(static_cast<double>(theta), (2.0 * i) / head_dim);
+                double angle = static_cast<double>(pos) * freq;
+                double c = std::cos(angle), s = std::sin(angle);
+                double x0 = base_q[h * head_dim + i];
+                double x1 = base_q[h * head_dim + i + half];
+                double r0 = x0 * c - x1 * s;
+                double r1 = x0 * s + x1 * c;
+                assert(std::fabs(q[h * head_dim + i] - static_cast<float>(r0)) < 1e-5f);
+                assert(std::fabs(q[h * head_dim + i + half] - static_cast<float>(r1)) < 1e-5f);
+                norm_before += x0 * x0 + x1 * x1;
+                norm_after += r0 * r0 + r1 * r1;
+            }
+            assert(std::fabs(norm_before - norm_after) < 1e-5);
+        }
+
+        const size_t iters = 10000;
+        volatile float sink = 0.0f;
+        start = Clock::now();
+        for (size_t it = 0; it < iters; it++) {
+            rope(tq, n_heads, head_dim, pos, theta);
+            sink = q[0];
+        }
+        end = Clock::now();
+        (void)sink;
+        secs = std::chrono::duration<double>(end - start).count();
+        double rp_flops = static_cast<double>(iters) * n_heads * half * 6.0;
+        double rp_bytes = static_cast<double>(iters) * 2.0 * total * sizeof(float);
+        print_perf("rope 12x128 (10k)", secs, rp_flops, rp_bytes);
+    }
+
+    // 9. matvec_bf16 (Qwen2.5-1.5B shapes: q_proj w/ bias, gate_proj w/o bias, lm_head w/o bias)
+    auto bench_matvec_bf16 = [&](const char* label, size_t M, size_t K, bool use_bias, size_t iters, bool verify_all) {
+        std::vector<float> xv(K), ov(M, 0.0f);
+        std::vector<uint16_t> wv(M * K);
+        std::vector<uint16_t> bv(use_bias ? M : 0);
+        for (size_t k = 0; k < K; k++) xv[k] = std::sin(static_cast<float>(k % 251) * 0.03f) * 0.1f;
+        for (size_t i = 0; i < M * K; i++) wv[i] = f32_to_bf16_trunc(static_cast<float>(static_cast<int>(i % 19) - 9) * 0.01f);
+        if (use_bias) {
+            for (size_t r = 0; r < M; r++) bv[r] = f32_to_bf16_trunc(static_cast<float>(static_cast<int>(r % 11) - 5) * 0.05f);
+        }
+        Tensor txv(xv.data(), 1, K, DType::F32);
+        Tensor twv(wv.data(), M, K, DType::BF16);
+        Tensor tbv(use_bias ? bv.data() : nullptr, 1, use_bias ? M : 0, DType::BF16);
+        Tensor tov(ov.data(), 1, M, DType::F32);
+
+        matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, 8);
+        size_t check_step = verify_all ? 1 : (M / 64 + 1);
+        for (size_t r = 0; r < M; r += check_step) {
+            double ref = use_bias ? static_cast<double>(bf16_to_fp32(bv[r])) : 0.0;
+            for (size_t k = 0; k < K; k++) {
+                ref += static_cast<double>(xv[k]) * bf16_to_fp32(wv[r * K + k]);
+            }
+            if (!(std::fabs(ov[r] - static_cast<float>(ref)) < 1e-4f)) {
+                std::cerr << "MISMATCH " << label << " r=" << r << " got=" << ov[r] << " ref=" << ref << " diff=" << std::fabs(ov[r] - ref) << "\n";
+                std::abort();
+            }
+        }
+
+        volatile float sink = 0.0f;
+        auto s = Clock::now();
+        for (size_t it = 0; it < iters; it++) {
+            matvec_bf16(txv, twv, use_bias ? &tbv : nullptr, tov, 8);
+            sink = ov[0];
+        }
+        auto e = Clock::now();
+        (void)sink;
+        double dt = std::chrono::duration<double>(e - s).count();
+        double mv_flops = static_cast<double>(iters) * (2.0 * M * K + (use_bias ? M : 0));
+        double mv_bytes = static_cast<double>(iters) * (static_cast<double>(M) * K * sizeof(uint16_t) + K * sizeof(float) + M * sizeof(float));
+        print_perf(label, dt, mv_flops, mv_bytes);
+    };
+
+    bench_matvec_bf16("matvec q_proj (x20)",   1536,   1536, true,  20, true);
+    bench_matvec_bf16("matvec gate (x10)",     8960,   1536, false, 10, false);
+    bench_matvec_bf16("matvec lm_head (x5)",   151936, 1536, false, 5,  false);
+
+    // 10. argmax (Qwen2.5-1.5B vocab_size = 151936)
+    {
+        std::vector<float> neg_logits = {-12.5f, -3.2f, -100.0f, -3.2f, -9.0f};
+        Tensor tneg(neg_logits.data(), 1, neg_logits.size(), DType::F32);
+        assert(argmax(tneg) == 1); // first max on tie, handles all-negative
+
+        std::vector<float> logits(vocab, -1.0f);
+        for (size_t i = 0; i < vocab; i++) logits[i] = std::sin(static_cast<float>(i) * 0.01f);
+        const size_t peak = 123456;
+        logits[peak] = 42.5f;
+        Tensor tlog(logits.data(), 1, vocab, DType::F32);
+        assert(argmax(tlog) == peak);
+
+        const size_t iters = 1000;
+        volatile size_t idx_sink = 0;
+        start = Clock::now();
+        for (size_t it = 0; it < iters; it++) {
+            idx_sink = argmax(tlog);
+        }
+        end = Clock::now();
+        (void)idx_sink;
+        secs = std::chrono::duration<double>(end - start).count();
+        double am_flops = static_cast<double>(iters) * vocab;
+        double am_bytes = static_cast<double>(iters) * vocab * sizeof(float);
+        print_perf("argmax 152k (1k)", secs, am_flops, am_bytes);
+    }
+
     std::cout << "\nAll kernels PASSED!\n";
     return 0;
 }
